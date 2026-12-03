@@ -1,1 +1,331 @@
-준비중
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>K-POP 맞추기 게임</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { margin: 0; background: #121212; color: #fff; text-align: center; padding: 20px; }
+    .box { max-width: 420px; margin: 0 auto; background: #1e1e1e; padding: 20px; border-radius: 16px; }
+    h1 { font-size: 22px; margin-top: 0; }
+    button {
+      width: 100%; padding: 14px; margin: 8px 0; border: none; border-radius: 10px;
+      font-size: 16px; font-weight: bold; cursor: pointer;
+    }
+    .btn-green { background: #1db954; color: #000; }
+    .btn-blue { background: #3b82f6; color: #fff; }
+    .btn-gray { background: #333; color: #fff; }
+    .btn-red { background: #ef4444; color: #fff; }
+    select { width: 100%; padding: 12px; border-radius: 8px; margin: 8px 0; font-size: 15px; }
+    #reader { width: 100%; margin: 12px 0; border-radius: 12px; overflow: hidden; }
+    #countdown { font-size: 80px; font-weight: 900; color: #1db954; margin: 30px 0; }
+    #answerBox { background: #2a2a2a; padding: 16px; border-radius: 12px; margin: 12px 0; display: none; }
+    .status { font-size: 14px; color: #aaa; margin: 10px 0; min-height: 20px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>🎵 K-POP 보드게임</h1>
+
+    <!-- 로그인 화면 -->
+    <div id="loginView">
+      <p style="color:#ccc; font-size:14px;">스포티파이 프리미엄 계정으로 로그인해 주세요.</p>
+      <button class="btn-green" onclick="loginWithSpotify()">스포티파이 로그인</button>
+    </div>
+
+    <!-- 메인 게임 화면 -->
+    <div id="appView" class="hidden">
+      <div style="text-align:left; font-size:13px; color:#aaa;">음악이 나올 기기 선택:</div>
+      <select id="deviceSelect"></select>
+      <button class="btn-gray" onclick="loadDevices()">🔄 기기 목록 새로고침</button>
+
+      <hr style="border:0; border-top:1px solid #333; margin:16px 0;" />
+
+      <!-- 스캔 / 대기 영역 -->
+      <div id="scanArea">
+        <button class="btn-green" onclick="startScanner()">📷 QR코드 스캔 시작</button>
+        <div id="reader"></div>
+        <button class="btn-blue" onclick="triggerSong('K001')">🧪 QR 없이 테스트 (K001 재생)</button>
+      </div>
+
+      <!-- 5초 카운트다운 영역 -->
+      <div id="countdownArea" class="hidden">
+        <p>잠시 후 하이라이트가 재생됩니다!</p>
+        <div id="countdown">5</div>
+      </div>
+
+      <!-- 재생 중 영역 -->
+      <div id="playingArea" class="hidden">
+        <h2>🎶 음악 재생 중...</h2>
+        <div id="answerBox"></div>
+        <button class="btn-blue" onclick="toggleAnswer()">👀 정답 보기 / 숨기기</button>
+        <button class="btn-red" onclick="stopAndReset()">⏹ 정지하고 다음 카드 스캔</button>
+      </div>
+
+      <div class="status" id="statusText"></div>
+      <button class="btn-gray" style="margin-top:20px; font-size:13px;" onclick="logout()">로그아웃</button>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================
+    // 👇 여기 두 줄만 본인 정보로 수정하세요!
+    // =========================================================
+    const CLIENT_ID = "fa3f2b1e0d614f378789ae21d7aa4c6e";
+    const REDIRECT_URI = "https://jpg0328-png.github.io/kpop-game/"; // 예: https://myid.github.io/kpop-game/
+
+    // =========================================================
+    // 👇 노래 목록 (startMs는 밀리초 단위: 45초 = 45000)
+    // =========================================================
+    const SONGS = {
+      "K001": {
+        trackId: "0a4MMyCrzT0En247IhqZbD", // NewJeans - Hype Boy
+        startMs: 53000,
+        artist: "NewJeans",
+        title: "Hype Boy",
+        year: 2022
+      },
+      "K002": {
+        trackId: "5QDLhrAOJJdNAmCTJ8xMyW", // BTS - Dynamite
+        startMs: 41000,
+        artist: "BTS",
+        title: "Dynamite",
+        year: 2020
+      }
+    };
+
+    const SCOPES = "user-read-playback-state user-modify-playback-state";
+    let html5QrCode = null;
+    let currentSong = null;
+
+    // --- 1. PKCE 로그인 처리 ---
+    function randomString(len) {
+      const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+      const vals = crypto.getRandomValues(new Uint8Array(len));
+      return Array.from(vals, v => chars[v % chars.length]).join("");
+    }
+
+    async function sha256(plain) {
+      const data = new TextEncoder().encode(plain);
+      return await crypto.subtle.digest("SHA-256", data);
+    }
+
+    function base64UrlEncode(buf) {
+      return btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+    }
+
+    async function loginWithSpotify() {
+      const verifier = randomString(64);
+      localStorage.setItem("pkce_verifier", verifier);
+      const challenge = base64UrlEncode(await sha256(verifier));
+
+      const params = new URLSearchParams({
+        response_type: "code",
+        client_id: CLIENT_ID,
+        scope: SCOPES,
+        code_challenge_method: "S256",
+        code_challenge: challenge,
+        redirect_uri: REDIRECT_URI
+      });
+      window.location = "https://accounts.spotify.com/authorize?" + params.toString();
+    }
+
+    async function exchangeToken(code) {
+      const verifier = localStorage.getItem("pkce_verifier");
+      const res = await fetch("https://accounts.spotify.com/api/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: CLIENT_ID,
+          grant_type: "authorization_code",
+          code: code,
+          redirect_uri: REDIRECT_URI,
+          code_verifier: verifier
+        })
+      });
+      const data = await res.json();
+      if (data.access_token) {
+        saveToken(data);
+        window.history.replaceState({}, document.title, REDIRECT_URI);
+      } else {
+        alert("로그인 실패: Client ID와 Redirect URI를 다시 확인해 주세요.");
+      }
+    }
+
+    function saveToken(data) {
+      localStorage.setItem("sp_token", data.access_token);
+      if (data.refresh_token) localStorage.setItem("sp_refresh", data.refresh_token);
+      localStorage.setItem("sp_expires", Date.now() + data.expires_in * 1000);
+    }
+
+    async function getValidToken() {
+      const expires = Number(localStorage.getItem("sp_expires") || 0);
+      if (Date.now() < expires - 60000) return localStorage.getItem("sp_token");
+
+      const refresh = localStorage.getItem("sp_refresh");
+      if (!refresh) return null;
+
+      const res = await fetch("https://accounts.spotify.com/api/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: CLIENT_ID,
+          grant_type: "refresh_token",
+          refresh_token: refresh
+        })
+      });
+      const data = await res.json();
+      if (data.access_token) {
+        saveToken(data);
+        return data.access_token;
+      }
+      return null;
+    }
+
+    function logout() {
+      localStorage.clear();
+      window.location = REDIRECT_URI;
+    }
+
+    // --- 2. 기기 조회 ---
+    async function loadDevices() {
+      const token = await getValidToken();
+      const res = await fetch("https://api.spotify.com/v1/me/player/devices", {
+        headers: { Authorization: "Bearer " + token }
+      });
+      const data = await res.json();
+      const select = document.getElementById("deviceSelect");
+      select.innerHTML = "";
+
+      if (!data.devices || data.devices.length === 0) {
+        select.innerHTML = "<option value=''>활성화된 기기가 없습니다 (스포티파이 앱을 켜세요)</option>";
+        setStatus("음악을 틀 기기에서 스포티파이를 켜고 아무 노래나 1초 재생 후 새로고침하세요.");
+        return;
+      }
+      data.devices.forEach(d => {
+        const opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = `${d.name} (${d.type})`;
+        select.appendChild(opt);
+      });
+      setStatus("기기 연결 준비 완료!");
+    }
+
+    // --- 3. QR 스캐너 ---
+    async function startScanner() {
+      if (html5QrCode) {
+        try { await html5QrCode.stop(); } catch (e) {}
+      }
+      html5QrCode = new Html5Qrcode("reader");
+      html5QrCode.start(
+        { facingMode: "environment" },
+        { fps: 10, qrbox: { width: 220, height: 220 } },
+        async (decodedText) => {
+          await html5QrCode.stop();
+          triggerSong(decodedText.trim());
+        }
+      ).catch(err => setStatus("카메라 권한을 허용해 주세요: " + err));
+    }
+
+    // --- 4. 5초 카운트다운 및 재생 ---
+    function triggerSong(code) {
+      const deviceId = document.getElementById("deviceSelect").value;
+      if (!deviceId) {
+        alert("먼저 음악이 나올 기기를 선택해 주세요!");
+        return;
+      }
+      const song = SONGS[code];
+      if (!song) {
+        alert("등록되지 않은 카드 코드입니다: " + code);
+        return;
+      }
+      currentSong = song;
+      document.getElementById("scanArea").classList.add("hidden");
+      document.getElementById("countdownArea").classList.remove("hidden");
+
+      let sec = 5;
+      const cdEl = document.getElementById("countdown");
+      cdEl.textContent = sec;
+
+      const timer = setInterval(async () => {
+        sec--;
+        if (sec > 0) {
+          cdEl.textContent = sec;
+        } else {
+          clearInterval(timer);
+          await playSong(deviceId, song);
+        }
+      }, 1000);
+    }
+
+    async function playSong(deviceId, song) {
+      const token = await getValidToken();
+      const res = await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`, {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          uris: ["spotify:track:" + song.trackId],
+          position_ms: song.startMs
+        })
+      });
+
+      document.getElementById("countdownArea").classList.add("hidden");
+      if (res.ok || res.status === 204) {
+        document.getElementById("playingArea").classList.remove("hidden");
+        const ans = document.getElementById("answerBox");
+        ans.style.display = "none";
+        ans.innerHTML = `<div style="font-size:28px; font-weight:bold;">${song.year}</div>
+                         <div style="font-size:18px; margin-top:6px;">${song.artist} - ${song.title}</div>`;
+        setStatus("재생 명령 전송 완료");
+      } else {
+        document.getElementById("scanArea").classList.remove("hidden");
+        setStatus("재생 오류(" + res.status + "): 기기에서 스포티파이가 켜져 있는지 확인하세요.");
+      }
+    }
+
+    function toggleAnswer() {
+      const ans = document.getElementById("answerBox");
+      ans.style.display = ans.style.display === "none" ? "block" : "none";
+    }
+
+    async function stopAndReset() {
+      const deviceId = document.getElementById("deviceSelect").value;
+      const token = await getValidToken();
+      if (deviceId) {
+        await fetch(`https://api.spotify.com/v1/me/player/pause?device_id=${deviceId}`, {
+          method: "PUT",
+          headers: { Authorization: "Bearer " + token }
+        });
+      }
+      document.getElementById("playingArea").classList.add("hidden");
+      document.getElementById("scanArea").classList.remove("hidden");
+      setStatus("다음 카드를 스캔하세요.");
+    }
+
+    function setStatus(msg) {
+      document.getElementById("statusText").textContent = msg;
+    }
+
+    // --- 앱 시작 ---
+    window.onload = async () => {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("code")) {
+        await exchangeToken(params.get("code"));
+      }
+      const token = await getValidToken();
+      if (token) {
+        document.getElementById("loginView").classList.add("hidden");
+        document.getElementById("appView").classList.remove("hidden");
+        loadDevices();
+      }
+    };
+  </script>
+</body>
+</html>
